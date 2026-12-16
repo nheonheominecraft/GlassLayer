@@ -1,6 +1,7 @@
 package com.drdisagree.glasslayer.xposed.systemui
 
 import android.app.Dialog
+import android.content.res.Resources
 import android.graphics.Color
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.DrawableWrapper
@@ -13,7 +14,9 @@ import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import androidx.core.graphics.ColorUtils
 import com.drdisagree.glasslayer.data.source.PrefKeys
+import com.drdisagree.glasslayer.xposed.compose.ComposeModifiers
 import com.drdisagree.glasslayer.xposed.compose.ComposeToolkit
+import com.drdisagree.glasslayer.xposed.glass.ComposeLiquidGlass
 import com.drdisagree.glasslayer.xposed.glass.GlassJoin
 import com.drdisagree.glasslayer.xposed.hook.Guard
 import com.drdisagree.glasslayer.xposed.hook.HookEnv
@@ -38,6 +41,8 @@ object VolumeGlass {
     private const val SLIDER_DEFAULTS = "androidx.compose.material3.SliderDefaults"
     private const val VOLUME_SLIDER_PACKAGE = "${SystemUiModule.PACKAGE}.volume.dialog.sliders."
     private const val VOLUME_PANEL_PACKAGE = "${SystemUiModule.PACKAGE}.volume.panel."
+    private const val AXION_BLUR_KT = "com.android.axion.blur.AxBlurSurfaceKt"
+    private const val AXION_DIALOG_PACKAGE = "${SystemUiModule.PACKAGE}.axion.volume."
     private const val PACKAGE_SHIFT = 24
     private const val OPAQUE = 255
     private const val PANEL_ID = "volume_dialog_background"
@@ -51,6 +56,7 @@ object VolumeGlass {
     private var ringerRef: WeakReference<View>? = null
     private val recomposeScopes = Collections.newSetFromMap(WeakHashMap<Any, Boolean>())
     private val panelScopes = WeakHashMap<Any, Boolean>()
+    private val axionScopes = WeakHashMap<Any, Boolean>()
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private var composeDepth = 0
@@ -100,7 +106,58 @@ object VolumeGlass {
                 Guard.run("VolumeGlass.segment_glass", Unit) { track.draw(chain.args) }
             }
         }
+        // AxionOS draws its compact dialog itself, on top of its own blur surface.
+        val axionHooks = HookEnv.findClass(AXION_BLUR_KT).hookMatching(Regex("axBlurBackground(-.*)?")) { chain ->
+            val method = chain.executable as Method
+            val scope = recomposeScope(method, chain.args)
+            // Cached per scope: a recomposition no longer has the dialog on its stack.
+            val inDialog = scope?.let { axionScopes.getOrPut(it) { calledFromAxionDialog() } } ?: calledFromAxionDialog()
+            if (!inDialog) return@hookMatching chain.proceed()
+            scope?.let { recomposeScopes.add(it) }
+            chain.proceedWithArgs { args -> applyAxionGlass(method, args) }
+        }
+        HookEnv.log("VolumeGlass: $axionHooks AxionOS dialog hooks")
+        hooks += axionHooks
         return hooks
+    }
+
+    private fun calledFromAxionDialog(): Boolean =
+        Thread.currentThread().stackTrace.any { it.className.startsWith(AXION_DIALOG_PACKAGE) }
+
+    // axBlurBackground(modifier, enabled, fallbackColor, tintColor, cornerRadius, settingsSpec, alpha, ...)
+    private fun applyAxionGlass(method: Method, args: Array<Any?>) {
+        if (!GlassConfig.volumeActive) return
+        val types = method.parameterTypes
+        val enabled = types.indexOfFirst { it == Boolean::class.javaPrimitiveType }
+        val color = types.indexOfFirst { it == Long::class.javaPrimitiveType }
+        val radius = types.indexOfFirst { it == Float::class.javaPrimitiveType }
+        val alpha = types.indexOfLast { it == Float::class.javaPrimitiveType }
+        if (enabled == -1 || color == -1 || radius == alpha) return
+        val modifier = args[0] ?: return
+        val argb = (args[color] as? Long)?.let { ComposeToolkit.toArgb(it) } ?: return
+        val radiusDp = (args[radius] as? Float)?.takeIf { it.isFinite() }
+        val strength = (args[alpha] as? Float)?.coerceIn(0f, 1f) ?: 1f
+
+        val drawer = ComposeModifiers.proxy("VolumeGlass.axion") { drawScope ->
+            if (GlassConfig.volumeActive) {
+                Guard.run("VolumeGlass.axion_glass", Unit) {
+                    val surface = GlassConfig.surface(PrefKeys.VOLUME)
+                    ComposeLiquidGlass.drawRounded(
+                        drawScope,
+                        radiusDp?.let { it * Resources.getSystem().displayMetrics.density },
+                        surface.blurRadiusPx,
+                        Color.TRANSPARENT,
+                        surface.style,
+                        strength
+                    )
+                }
+            }
+        } ?: return
+        args[0] = ComposeModifiers.drawBehind(modifier, drawer) ?: return
+        // Stock blur off, so it paints only the tinted fallback over the glass.
+        args[enabled] = false
+        val tintAlpha = (OPAQUE * GlassConfig.volumeTint * strength).roundToInt().coerceIn(0, OPAQUE)
+        args[color] = ComposeToolkit.colorOf(ColorUtils.setAlphaComponent(argb, tintAlpha))
     }
 
     fun refresh() {

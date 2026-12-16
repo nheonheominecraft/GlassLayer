@@ -43,6 +43,11 @@ object VolumeGlass {
     private const val VOLUME_PANEL_PACKAGE = "${SystemUiModule.PACKAGE}.volume.panel."
     private const val AXION_BLUR_KT = "com.android.axion.blur.AxBlurSurfaceKt"
     private const val AXION_DIALOG_PACKAGE = "${SystemUiModule.PACKAGE}.axion.volume."
+    private const val AXION_ROOT = "${AXION_DIALOG_PACKAGE}AxionVolumeDialog\$FrameLayoutTouchPassthrough"
+    private const val AXION_UI = "${AXION_DIALOG_PACKAGE}ui.composable."
+    private const val BACKGROUND_KT = "androidx.compose.foundation.BackgroundKt"
+    private const val AXION_CARD_RADIUS_DP = 28f
+    private const val AXION_LAMBDAS = 30
     private const val PACKAGE_SHIFT = 24
     private const val OPAQUE = 255
     private const val PANEL_ID = "volume_dialog_background"
@@ -60,6 +65,8 @@ object VolumeGlass {
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private var composeDepth = 0
+    private var axionShowing = false
+    private var axionLogged = false
 
     fun install(): Int {
         var hooks = 0
@@ -118,7 +125,65 @@ object VolumeGlass {
         }
         HookEnv.log("VolumeGlass: $axionHooks AxionOS dialog hooks")
         hooks += axionHooks
+        if (axionHooks == 0) hooks += installAxionBackground()
         return hooks
+    }
+
+    // Older AxionOS builds have no blur surface: their cards are clip(shape).background(color).
+    private fun installAxionBackground(): Int {
+        val root = HookEnv.findClass(AXION_ROOT) ?: return 0
+        var hooks = root.hookMatchingBefore(Regex("onAttachedToWindow")) { axionShowing = true }
+        hooks += root.hookMatchingBefore(Regex("onDetachedFromWindow")) { axionShowing = false }
+        val background = HookEnv.findClass(BACKGROUND_KT).hookMatching(Regex("background-[^$]+")) { chain ->
+            if (!axionShowing || !GlassConfig.volumeActive || !drawingAxionCard()) return@hookMatching chain.proceed()
+            chain.proceedWithArgs { args -> applyAxionCard(args) }
+        }
+        deoptimizeAxionCallers()
+        HookEnv.log("VolumeGlass: $background AxionOS background hooks")
+        return hooks + background
+    }
+
+    // ART may have inlined background() into these, which would skip the hook.
+    private fun deoptimizeAxionCallers() {
+        val content = "${AXION_UI}VolumeDialogContentKt"
+        val names = listOf(content, "${AXION_UI}RingerControlKt") +
+                (0 until AXION_LAMBDAS).map { "$content\$\$ExternalSyntheticLambda$it" }
+        names.mapNotNull { HookEnv.findClass(it) }
+            .flatMap { it.declaredMethods.asList() }
+            .forEach { method -> Guard.run("VolumeGlass.deoptimize", Unit) { HookEnv.module.deoptimize(method) } }
+    }
+
+    private fun drawingAxionCard(): Boolean {
+        val stack = Thread.currentThread().stackTrace
+        // RingerRow's own background is the accent dot behind the selected mode, not a card.
+        return stack.any { it.className.startsWith(AXION_UI) } && stack.none { it.methodName.startsWith("RingerRow") }
+    }
+
+    // background(modifier, color, shape); the modifier is already clipped to the card.
+    private fun applyAxionCard(args: Array<Any?>) {
+        val modifier = args[0] ?: return
+        val argb = (args[1] as? Long)?.let { ComposeToolkit.toArgb(it) } ?: return
+        val drawer = ComposeModifiers.proxy("VolumeGlass.axion_card") { drawScope ->
+            if (GlassConfig.volumeActive) {
+                Guard.run("VolumeGlass.axion_card_glass", Unit) {
+                    val surface = GlassConfig.surface(PrefKeys.VOLUME)
+                    ComposeLiquidGlass.drawRounded(
+                        drawScope,
+                        AXION_CARD_RADIUS_DP * Resources.getSystem().displayMetrics.density,
+                        surface.blurRadiusPx,
+                        Color.TRANSPARENT,
+                        surface.style
+                    )
+                }
+            }
+        } ?: return
+        args[0] = ComposeModifiers.drawBehind(modifier, drawer) ?: return
+        val tintAlpha = (OPAQUE * GlassConfig.volumeTint).roundToInt().coerceIn(0, OPAQUE)
+        args[1] = ComposeToolkit.colorOf(ColorUtils.setAlphaComponent(argb, tintAlpha))
+        if (!axionLogged) {
+            axionLogged = true
+            HookEnv.log("VolumeGlass: AxionOS card glassed")
+        }
     }
 
     private fun calledFromAxionDialog(): Boolean =
